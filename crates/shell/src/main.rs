@@ -30,6 +30,8 @@ use windows::Win32::UI::HiDpi::*;
 const HELP: &str = "smooth [option]
   (nothing)     start, or open the settings of the running copy
   --try         start beside the Windows taskbar: nothing is hidden, no keys are taken
+  --preview <study|coding|gaming>   open a separate preview workspace
+  --quit-preview <study|coding|gaming>   end that preview workspace
   --quit        end the running copy
   --restore     bring the Windows taskbar back
   --install     copy to your programs, with a shortcut
@@ -43,7 +45,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
-    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version") {
+    if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version" | "--preview" | "--quit-preview") {
         // A program without a console can still write to the one it was started from.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
     }
@@ -57,6 +59,12 @@ fn main() {
     smooth_core::i18n::set_language(util::system_look().language);
     match first {
         "" | "--try" => run(first == "--try"),
+        "--preview" | "--quit-preview" => {
+            if let Err(e) = preview(arg(1), first == "--quit-preview") {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
         "--render" => {
             if let Err(e) = render::run(&args[1..]) {
                 eprintln!("{e}");
@@ -83,6 +91,27 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+/// Named preview data never touches the installed Smooth settings.
+fn preview(name: &str, quit: bool) -> std::io::Result<()> {
+    let profile = smooth_core::config::Config::preview_profile(name).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Choose study, coding or gaming"))?;
+    let base = std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let dir = base.join("SmoothNextPreview").join(name);
+    std::env::set_var("SMOOTH_HOME", &dir);
+    if quit {
+        if let Some(pid) = win::call(win::Call::Quit) {
+            guard::ended(pid, Duration::from_secs(10));
+        }
+    } else {
+        std::fs::create_dir_all(&dir)?;
+        let config = dir.join("config.toml");
+        if !config.exists() {
+            profile.save(&config)?;
+        }
+        run(true);
+    }
+    Ok(())
 }
 
 fn run(trial: bool) {

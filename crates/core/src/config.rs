@@ -405,6 +405,37 @@ impl Ai {
     }
 }
 impl Config {
+    /// Separate first-run layouts for the fork's non-destructive preview workspaces.
+    pub fn preview_profile(name: &str) -> Option<Self> {
+        use Island::*;
+        let mut c = Self::default();
+        c.bar.order = match name {
+            "study" => vec![Status, Pill, Apps, ScreenTime],
+            "coding" => vec![Memory, Cpu, Disk, Status, Pill, Apps, Network, Github, Ai],
+            "gaming" => vec![Status, Pill, Apps, Cpu, Memory, Network],
+            _ => return None,
+        };
+        c.general.replace_taskbar = false;
+        c.general.win_key = false;
+        c.general.alt_tab = false;
+        c.general.media_keys = false;
+        c.general.clips_key = false;
+        c.general.updates = false;
+        c.feeds.clipboard = false;
+        c.home.stash = false;
+        c.alerts.codes = false;
+        c.bar.floating_panels = true;
+        if name == "gaming" {
+            c.bar.hide = Hide::Covered;
+            c.bar.reserve_space = false;
+        }
+        if name == "study" {
+            c.look.style = MotionStyle::Calm;
+            c.alerts.do_not_disturb = true;
+        }
+        Some(c)
+    }
+
     /// One bad value must not throw away the whole file, so each section is read on its own.
     pub fn parse(text: &str) -> Config {
         let Ok(t) = text.parse::<toml::Table>() else { return Config::default() };
@@ -557,5 +588,27 @@ mod tests {
         let c = Config::parse("[look]\ntint = 9.0\naccent = \"red\"\n[alerts]\nseconds = 0\n");
         assert_eq!((c.look.tint, c.look.accent.as_str(), c.alerts.seconds), (0.95, "", 2));
         assert_eq!(Config::parse("[look]\naccent = \"windows\"\n").look.accent, "windows");
+    }
+}
+
+#[cfg(test)]
+mod preview_profile_tests {
+    use super::*;
+
+    #[test]
+    fn preview_profiles_are_distinct_and_do_not_take_over_windows() {
+        let study = Config::preview_profile("study").unwrap();
+        let coding = Config::preview_profile("coding").unwrap();
+        let gaming = Config::preview_profile("gaming").unwrap();
+        assert_ne!(study.bar.order, coding.bar.order);
+        assert_ne!(coding.bar.order, gaming.bar.order);
+        assert_eq!(gaming.bar.hide, Hide::Covered);
+        for profile in [study, coding, gaming] {
+            assert!(!profile.general.replace_taskbar);
+            assert!(!profile.general.win_key);
+            assert!(!profile.general.updates);
+            assert!(!profile.feeds.clipboard);
+        }
+        assert!(Config::preview_profile("../unsafe").is_none());
     }
 }
