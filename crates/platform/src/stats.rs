@@ -42,7 +42,7 @@ pub struct Process {
 #[derive(Default)]
 pub struct Sampler {
     cpu: (u64, u64),
-    net: Option<(u64, u64, Instant)>,
+    net: Option<(u32, u64, u64, Instant)>,
     /// Idle time and clock of each drive, by its number.
     drives: HashMap<u32, (i64, i64)>,
     /// `(creation_time, kernel + user)` per PID for `top()`.
@@ -73,14 +73,7 @@ impl Sampler {
         unsafe {
             let _ = GlobalMemoryStatusEx(&mut m);
         }
-        let (rx, tx) = traffic();
-        let now = Instant::now();
-        let (mut down, mut up) = (0.0, 0.0);
-        if let Some((r0, t0, at)) = self.net {
-            let s = (now - at).as_secs_f64().max(0.001);
-            (down, up) = (rx.saturating_sub(r0) as f64 / s, tx.saturating_sub(t0) as f64 / s);
-        }
-        self.net = Some((rx, tx, now));
+        let (down, up) = self.sample_traffic(traffic(), Instant::now());
         let mut list = if disks { self::disks() } else { vec![] };
         if disk_activity && !list.is_empty() {
             self.activity(&mut list);
@@ -88,6 +81,23 @@ impl Sampler {
             self.drives.clear();
         }
         Stats { cpu: if first || dt == 0 { 0.0 } else { 1.0 - di as f32 / dt as f32 }, mem_used: m.ullTotalPhys - m.ullAvailPhys, mem_total: m.ullTotalPhys, disks: list, down, up }
+    }
+
+    /// Do not subtract counters from different interfaces or across a disconnect.
+    fn sample_traffic(&mut self, counters: Option<(u32, u64, u64)>, now: Instant) -> (f64, f64) {
+        let previous = self.net.take();
+        let Some((index, rx, tx)) = counters else { return (0.0, 0.0) };
+        self.net = Some((index, rx, tx, now));
+        let Some((old_index, old_rx, old_tx, at)) = previous else { return (0.0, 0.0) };
+        if old_index != index || rx < old_rx || tx < old_tx {
+            return (0.0, 0.0);
+        }
+        let Some(elapsed) = now.checked_duration_since(at) else { return (0.0, 0.0) };
+        if elapsed.is_zero() {
+            return (0.0, 0.0);
+        }
+        let seconds = elapsed.as_secs_f64().max(0.001);
+        ((rx - old_rx) as f64 / seconds, (tx - old_tx) as f64 / seconds)
     }
 
     /// Partitions of one drive share its activity, as in Task Manager.
@@ -170,18 +180,18 @@ fn process_cpu(old: Option<(u64, u64)>, created: u64, used: u64, dt: u64) -> f32
     }
 }
 
-fn traffic() -> (u64, u64) {
+fn traffic() -> Option<(u32, u64, u64)> {
     unsafe {
         // Only the interface that leads to the internet; virtual ones would count twice.
         let mut i = 0u32;
         if GetBestInterface(u32::from_le_bytes([1, 1, 1, 1]), &mut i) != 0 {
-            return (0, 0);
+            return None;
         }
         let mut row = MIB_IF_ROW2 { InterfaceIndex: i, ..Default::default() };
         if GetIfEntry2(&mut row).is_err() {
-            return (0, 0);
+            return None;
         }
-        (row.InOctets, row.OutOctets)
+        Some((i, row.InOctets, row.OutOctets))
     }
 }
 
@@ -235,6 +245,20 @@ pub fn disks() -> Vec<Disk> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn traffic_restarts_baseline_after_switch_disconnect_or_counter_reset() {
+        let mut s = Sampler::default();
+        let now = Instant::now();
+        let at = |seconds| now + Duration::from_secs(seconds);
+        assert_eq!(s.sample_traffic(Some((5, 100, 200)), at(0)), (0.0, 0.0));
+        assert_eq!(s.sample_traffic(Some((5, 300, 300)), at(2)), (100.0, 50.0));
+        assert_eq!(s.sample_traffic(Some((9, 90_000, 80_000)), at(4)), (0.0, 0.0));
+        assert_eq!(s.sample_traffic(Some((9, 90_200, 80_100)), at(6)), (100.0, 50.0));
+        assert_eq!(s.sample_traffic(None, at(8)), (0.0, 0.0));
+        assert_eq!(s.sample_traffic(Some((9, 95_000, 85_000)), at(10)), (0.0, 0.0));
+        assert_eq!(s.sample_traffic(Some((9, 20, 10)), at(12)), (0.0, 0.0));
+        assert_eq!(s.sample_traffic(Some((9, 220, 110)), at(14)), (100.0, 50.0));
+    }
     #[test]
     fn activity_is_the_time_not_idle() {
         assert_eq!(busy((0, 0), (75, 100)), 0.25);
